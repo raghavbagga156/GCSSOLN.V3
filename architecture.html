@@ -1,0 +1,756 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Altnautica Command — System Architecture</title>
+<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+<script type="module">
+  import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+  window.__mermaid = mermaid;
+</script>
+<style>
+  :root{
+    --bg:#0a0c10; --panel:#11151c; --border:#222a35; --text:#e6edf3;
+    --muted:#9aa7b4; --accent:#4a90d9; --accent2:#d9a441;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;background:var(--bg);color:var(--text);
+    font-family:'Inter',system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+    line-height:1.6;-webkit-font-smoothing:antialiased}
+  #wrap{max-width:1180px;margin:0 auto;padding:48px 28px 120px}
+  h1{font-size:2.4rem;font-weight:800;letter-spacing:-.02em;
+    background:linear-gradient(90deg,#fff,#7fb4ec);-webkit-background-clip:text;
+    background-clip:text;-webkit-text-fill-color:transparent;margin:.2em 0 .4em}
+  h2{font-size:1.55rem;font-weight:700;margin-top:2.4em;padding-bottom:.3em;
+    border-bottom:1px solid var(--border);color:#cfe2f7}
+  h3{font-size:1.15rem;color:var(--accent2);margin-top:1.8em}
+  a{color:var(--accent);text-decoration:none}
+  a:hover{text-decoration:underline}
+  p,li{color:var(--text)}
+  blockquote{border-left:3px solid var(--accent);background:#0e141d;
+    margin:1.2em 0;padding:.6em 1.1em;color:var(--muted);border-radius:0 8px 8px 0}
+  code{background:#161b22;border:1px solid var(--border);border-radius:5px;
+    padding:.12em .4em;font-family:'JetBrains Mono',ui-monospace,monospace;font-size:.88em}
+  pre{background:#0d1117;border:1px solid var(--border);border-radius:10px;
+    padding:16px;overflow:auto}
+  pre code{background:none;border:none;padding:0}
+  table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.93rem}
+  th,td{border:1px solid var(--border);padding:8px 12px;text-align:left}
+  th{background:#141a23;color:#cfe2f7}
+  tr:nth-child(even) td{background:#0e131b}
+  .mermaid{background:#0d1117;border:1px solid var(--border);border-radius:12px;
+    padding:22px;margin:1.6em 0;text-align:center;overflow:auto}
+  hr{border:none;border-top:1px solid var(--border);margin:2.4em 0}
+  sub{color:var(--muted)}
+  #toc-bar{position:sticky;top:0;background:rgba(10,12,16,.86);backdrop-filter:blur(8px);
+    border-bottom:1px solid var(--border);padding:10px 28px;font-size:.82rem;
+    color:var(--muted);z-index:10}
+  #loading{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+    background:var(--bg);color:var(--accent);font-size:1rem;z-index:50}
+</style>
+</head>
+<body>
+<div id="loading">Rendering architecture &amp; diagrams…</div>
+<div id="toc-bar">⛬ Altnautica Command — System Architecture &nbsp;·&nbsp; rendered locally &nbsp;·&nbsp; scroll for 13 diagrams</div>
+<div id="wrap"><div id="content"></div></div>
+<script id="source" type="text/markdown"># Altnautica Command â€” System Architecture
+
+> **Open-source, browser-based Ground Control Station (GCS) for software-defined drones.**
+> ArduPilot Â· PX4 Â· Betaflight Â· iNav â€” one unified `DroneProtocol` adapter, in the browser.
+>
+> Next.js 16 Â· React 19 Â· Zustand 5 Â· TypeScript (strict) Â· Electron 41 Â· Convex (optional cloud)
+> ~98K LOC TypeScript Â· ~60 FC panels Â· 83 MAVLink decoders Â· 65 iNav decoders Â· ~64 ring-buffered stores
+
+---
+
+## Table of contents
+
+1. [System context (the whole ecosystem)](#1-system-context)
+2. [Connection modes â€” local-first vs cloud](#2-connection-modes)
+3. [Browser application â€” layered architecture](#3-browser-application-layered-architecture)
+4. [The protocol stack (the heart of the system)](#4-the-protocol-stack)
+5. [Transport layer](#5-transport-layer)
+6. [Telemetry data flow â€” bytes to pixels](#6-telemetry-data-flow)
+7. [Cloud relay topology](#7-cloud-relay-topology)
+8. [Command queue lifecycle](#8-command-queue-lifecycle)
+9. [Convex data model](#9-convex-data-model)
+10. [Firmware flashing pipeline](#10-firmware-flashing-pipeline)
+11. [Mission planning pipeline](#11-mission-planning-pipeline)
+12. [Desktop (Electron) process model](#12-desktop-electron-process-model)
+13. [Deployment topology](#13-deployment-topology)
+14. [Module map](#14-module-map)
+
+---
+
+## 1. System context
+
+The 30,000-foot view: a browser GCS at the center, talking to drones either **directly** (field mode) or **through a cloud relay** (fleet mode), pairing with the Rust onboard **ADOS Drone Agent**, and drawing on a handful of optional external services.
+
+```mermaid
+graph TB
+    OP(["ðŸ‘¤ Operator<br/>browser or desktop app"])
+
+    subgraph EDGE["ðŸ›©ï¸  THE AIRCRAFT / GROUND NODE"]
+        AGENT["ðŸ¤– ADOS Drone Agent<br/><i>Rust onboard companion</i><br/>long-range link Â· HD video Â· mesh Â· plugins"]
+        FC["ðŸš Flight Controller<br/>ArduPilot Â· PX4 Â· Betaflight Â· iNav<br/><i>MAVLink v2 / MSP v1Â·v2</i>"]
+        PERIPH["ðŸ”Œ Peripherals<br/>GPS Â· IMU Â· baro Â· camera<br/>WFB radio Â· CAN/DroneCAN nodes"]
+    end
+
+    subgraph APP["ðŸ–¥ï¸  ALTNAUTICA COMMAND  (Next.js 16, port 4000)"]
+        GCS["Browser GCS<br/>React 19 Â· Zustand Â· Leaflet Â· Cesium"]
+        DESK["Electron 41 wrapper<br/><i>(native WebSerial/WebUSB distribution)</i>"]
+    end
+
+    subgraph RELAY["â˜ï¸  CLOUD RELAY  (optional Â· self-hostable end-to-end)"]
+        CONVEX["Convex backend<br/>auth Â· fleet Â· missions Â· pairing<br/>plugins Â· signing keys Â· ADS-B"]
+        MQTT["MQTT broker (Mosquitto)<br/>+ MQTTâ†’Convex bridge<br/><i>via Cloudflare Tunnel :9001</i>"]
+        VIDEO["Video relay<br/>RTSP/WHEP â†’ WebSocket fMP4 (ffmpeg)"]
+    end
+
+    subgraph EXT["ðŸŒ  EXTERNAL SERVICES  (all optional)"]
+        ELEV["Open Elevation<br/><i>terrain following</i>"]
+        CESIUM["Cesium Ion<br/><i>3D tiles + imagery</i>"]
+        GROQ["Groq LLM<br/><i>AI PID tuning</i>"]
+        GH["GitHub API<br/><i>PX4 firmware releases</i>"]
+        TILES["Map tile providers<br/><i>OSM / ArcGIS / satellite</i>"]
+    end
+
+    OP --> GCS
+    OP --> DESK
+    DESK -. embeds .-> GCS
+
+    GCS == "â‘  direct: WebSerial (USB)" ==> FC
+    GCS == "â‘  direct: WebSocket (MAVLink)" ==> FC
+    GCS == "â‘  direct: HTTP/WS (LAN)" ==> AGENT
+    GCS == "â‘¡ cloud: reactive queries" ==> CONVEX
+    GCS == "â‘¡ cloud: MQTT (telemetry)" ==> MQTT
+    GCS == "â‘¡ cloud: fMP4 video" ==> VIDEO
+
+    AGENT --- FC
+    AGENT --- PERIPH
+    AGENT -- "heartbeat + telemetry" --> MQTT
+    AGENT -- "HD video" --> VIDEO
+    MQTT --> CONVEX
+
+    GCS --> ELEV
+    GCS --> CESIUM
+    GCS --> GROQ
+    GCS --> GH
+    GCS --> TILES
+
+    classDef app fill:#0b2545,stroke:#4a90d9,color:#fff
+    classDef relay fill:#1e3a5f,stroke:#4a90d9,color:#fff
+    classDef hw fill:#3a1e1e,stroke:#d94a4a,color:#fff
+    classDef ext fill:#23252b,stroke:#888,color:#ddd
+    class GCS,DESK app
+    class CONVEX,MQTT,VIDEO relay
+    class FC,AGENT,PERIPH hw
+    class ELEV,CESIUM,GROQ,GH,TILES ext
+```
+
+**The defining idea:** the browser is local-first. Field operations need *no* cloud account and work fully offline; the cloud relay is a pure overlay for reaching drones across networks and managing a fleet â€” and every piece of it can run on your own servers.
+
+---
+
+## 2. Connection modes
+
+Mode selection is **automatic**, keyed off `window.location.protocol` (see `isDemoMode()` / cloud-mode detection in `src/lib/utils.ts`):
+
+- **Plain HTTP / Electron â†’ FIELD MODE** â€” the browser drives hardware directly.
+- **HTTPS â†’ CLOUD MODE** â€” commands and telemetry route through the relay (a browser can't open raw serial to a drone three networks away).
+
+```mermaid
+graph LR
+    subgraph DECIDE["Mode resolution"]
+        Q{"window.location<br/>.protocol ?"}
+    end
+    Q -- "http: / electron" --> FIELD
+    Q -- "https:" --> CLOUD
+
+    subgraph FIELD["ðŸŸ¢ FIELD MODE â€” local-first, offline-capable"]
+        F1["WebSerial â†’ USB flight controller"]
+        F2["WebSocket â†’ MAVLink endpoint / SITL bridge"]
+        F3["HTTP + WS â†’ ADOS agent on the LAN<br/><i>(mDNS / hostname / IP)</i>"]
+    end
+
+    subgraph CLOUD["ðŸ”µ CLOUD MODE â€” fleet, cross-network"]
+        C1["Convex reactive queries<br/><i>fleet state, commands, missions</i>"]
+        C2["MQTT over Cloudflare Tunnel<br/><i>live telemetry @ â‰¥2 Hz</i>"]
+        C3["Video relay (WHEP/WebSocket)<br/><i>HD downlink</i>"]
+    end
+
+    classDef f fill:#10331f,stroke:#3fae6a,color:#fff
+    classDef c fill:#0b2545,stroke:#4a90d9,color:#fff
+    class F1,F2,F3 f
+    class C1,C2,C3 c
+```
+
+There is also a third mode for development and UI work: **DEMO MODE** (`NEXT_PUBLIC_DEMO_MODE=true` or `?demo=true`), which swaps the real protocol for `src/mock/mock-protocol.ts` driven by `src/mock/engine.ts` â€” five simulated drones with realistic flight data, no hardware.
+
+---
+
+## 3. Browser application â€” layered architecture
+
+A strict adapter architecture: UI never touches wire formats. Everything funnels through the `DroneProtocol` interface.
+
+```mermaid
+graph TB
+    subgraph L1["â‘  PRESENTATION  Â·  src/app  +  src/components"]
+        direction LR
+        ROUTES["App Router routes<br/>/ Â· /plan Â· /flight Â· /simulate<br/>/command Â· /flight-logs Â· /hud Â· /pair"]
+        UIPANELS["~60 FC config panels Â· indicators Â· HUD<br/>Leaflet maps Â· Cesium 3D Â· charts (uPlot/Recharts)<br/>vision overlays Â· planner Â· fleet grid"]
+    end
+
+    subgraph L2["â‘¡ INTERACTION  Â·  src/hooks"]
+        HOOKS["usePanelParams Â· useArmedLock Â· useUnsavedGuard<br/>useTelemetryFreshness Â· input/gamepad hooks"]
+    end
+
+    subgraph L3["â‘¢ STATE  Â·  src/stores  (~64 Zustand stores)"]
+        direction LR
+        DM["drone-manager<br/><i>ManagedDrone, select,<br/>bridgeTelemetry()</i>"]
+        TELE["telemetry-store<br/><i>RingBuffer&lt;T&gt; attitude,<br/>GPS, battery, EKFâ€¦</i>"]
+        DOMAIN["mission Â· planner Â· pattern Â· geofence<br/>rally Â· signing Â· settings Â· agent-connection<br/>ground-station Â· fleet Â· vision Â· â€¦"]
+    end
+
+    subgraph L4["â‘£ PROTOCOL ABSTRACTION  Â·  src/lib/protocol/types/core.ts"]
+        IFACE["DroneProtocol interface<br/><b>every FC operation goes through here</b>"]
+    end
+
+    subgraph L5["â‘¤ ADAPTERS  Â·  src/lib/protocol"]
+        direction LR
+        MAVA["mavlink-adapter<br/><i>MAVLink v2</i>"]
+        MSPA["msp-adapter<br/><i>MSP v1/v2, iNav</i>"]
+        MOCKA["mock-protocol<br/><i>demo mode</i>"]
+    end
+
+    subgraph L6["â‘¥ TRANSPORT  Â·  src/lib/protocol/transport"]
+        TR["WebSerial Â· WebSocket Â· MQTT-MAVLink<br/>BLE Â· CAN Â· SLCAN Â· WebUSB (flashing)"]
+    end
+
+    subgraph SIDE["DOMAIN LIBRARIES  Â·  src/lib"]
+        LIBS["patterns Â· drawing Â· terrain Â· formats (KML/CSV/.plan)<br/>analysis (FFT/PID) Â· flight-analysis Â· video (MSE/WebRTC)<br/>ai Â· dataflash/ulog/tlog parsers Â· validation Â· transforms"]
+    end
+
+    L1 --> L2 --> L3 --> L4 --> L5 --> L6
+    LIBS -.feeds.-> L3
+    L6 ==> HW(["ðŸš Flight Controller / Agent"])
+
+    classDef pres fill:#0b2545,stroke:#4a90d9,color:#fff
+    classDef state fill:#1e3a5f,stroke:#4a90d9,color:#fff
+    classDef proto fill:#3a2a0b,stroke:#d9a441,color:#fff
+    classDef lib fill:#23252b,stroke:#888,color:#ddd
+    class ROUTES,UIPANELS pres
+    class DM,TELE,DOMAIN state
+    class IFACE,MAVA,MSPA,MOCKA proto
+    class LIBS lib
+```
+
+**Non-negotiable rules baked into this architecture** (from `CLAUDE.md`):
+
+| Rule | Why |
+|------|-----|
+| Always go through `DroneProtocol` | The adapter pattern *is* the architecture â€” one UI, four firmwares + mock. |
+| FC panels use `usePanelParams` | Batched load, retry, dirty tracking, RAM write, flash commit â€” never raw `getParameter()`. |
+| Telemetry uses `RingBuffer<T>` | 30 min @ 10 Hz = 18,000 entries/channel; unbounded arrays leak memory. |
+| Everything works in demo mode | Every feature mockable in `src/mock/`. |
+| Safety guards mandatory | `use-armed-lock` blocks writes while armed; `use-unsaved-guard` warns on dirty nav. |
+
+---
+
+## 4. The protocol stack
+
+This is the densest and most important subsystem: a unified abstraction over two completely different wire protocols (binary MAVLink v2 and MSP v1/v2), plus firmware-specific behavior, plus optional HMAC frame signing.
+
+```mermaid
+graph TB
+    CORE["<b>DroneProtocol</b> interface<br/>src/lib/protocol/types/core.ts<br/><i>getParameter Â· setParameter Â· onAttitude Â· sendCommand Â· uploadMission Â· â€¦</i>"]
+
+    subgraph MAV["MAVLink v2 path  Â·  src/lib/protocol"]
+        direction TB
+        MADAPT["mavlink-adapter.ts<br/><i>+ split: callbacks Â· commands Â· params Â· missions Â· logs Â· frame-handlers</i>"]
+        MPARSE["mavlink-parser.ts<br/>CRC_EXTRA map Â· frame decoder<br/>83 message decoders"]
+        MENC["mavlink-encoder.ts<br/><i>encoders/: frame Â· control Â· mission Â· params Â· ekf-source Â· peripheral</i>"]
+        MSIGN["mavlink-signer.ts<br/>HMAC-SHA256 Â· non-extractable<br/>Web Crypto key Â· SETUP_SIGNING"]
+        MMSG["messages/: telemetry Â· mission Â· calibration<br/>nav-safety Â· peripheral Â· vision Â· vehicle-info"]
+        MHAND["handlers/: telemetry Â· calibration Â· nav-safety<br/>can Â· info Â· debug Â· vision"]
+    end
+
+    subgraph MSP["MSP v1/v2 path  Â·  src/lib/protocol/msp"]
+        direction TB
+        SADAPT["msp-adapter.ts<br/><i>+ split: commands Â· params Â· telemetry Â· inav</i>"]
+        SCODEC["msp-codec.ts Â· msp-parser.ts<br/>MSPv1 + MSPv2 framing"]
+        SDEC["~65 decoders: status Â· sensors Â· motor<br/>config Â· inav Â· ext Â· blackbox"]
+        SENC["msp-encoders Â· msp-encoders-inav<br/>~15 encoders Â· name-based settings"]
+        SPOLL["msp-telemetry-poller Â· msp-serial-queue"]
+    end
+
+    subgraph FW["Firmware handlers  Â·  src/lib/protocol/firmware"]
+        AP["ardupilot.ts"]
+        PX["px4.ts"]
+        BF["betaflight.ts"]
+        IN["inav.ts"]
+        GEN["generic-handler.ts"]
+    end
+
+    DETECT["detector.ts<br/><i>auto-detect firmware + protocol</i>"]
+    QUEUE["command-queue.ts<br/><i>ack tracking, retry</i>"]
+    MOCK["src/mock/mock-protocol.ts<br/><i>full impl for demo mode</i>"]
+
+    CORE --> MADAPT
+    CORE --> SADAPT
+    CORE --> MOCK
+    MADAPT --> MPARSE & MENC & MSIGN
+    MPARSE --> MMSG --> MHAND
+    SADAPT --> SCODEC --> SDEC & SENC
+    SADAPT --> SPOLL
+    MADAPT -.uses.-> FW
+    SADAPT -.uses.-> FW
+    DETECT -.selects.-> MADAPT & SADAPT
+    MADAPT --> QUEUE
+
+    classDef core fill:#3a2a0b,stroke:#d9a441,color:#fff
+    classDef mav fill:#0b2545,stroke:#4a90d9,color:#fff
+    classDef msp fill:#10331f,stroke:#3fae6a,color:#fff
+    classDef fw fill:#2a1133,stroke:#a86fd9,color:#fff
+    class CORE core
+    class MADAPT,MPARSE,MENC,MSIGN,MMSG,MHAND mav
+    class SADAPT,SCODEC,SDEC,SENC,SPOLL msp
+    class AP,PX,BF,IN,GEN fw
+```
+
+**MAVLink signing** is a standout security feature: HMAC-SHA256 on every outbound MAVLink v2 frame, the 32-byte key held only in the browser as a non-extractable Web Crypto key, enrolled with the FC once via `SETUP_SIGNING`. Flip "require mode" and the FC rejects any unsigned command.
+
+---
+
+## 5. Transport layer
+
+The adapters are transport-agnostic. The same MAVLink adapter runs over USB serial, a WebSocket, MQTT, BLE, or a CAN forward â€” selected per connection.
+
+```mermaid
+graph LR
+    ADAPT["DroneProtocol adapter"]
+
+    subgraph T["src/lib/protocol/transport"]
+        WSER["webserial.ts<br/><i>USB Â· Chrome/Edge only</i>"]
+        WSOCK["websocket.ts<br/><i>MAVLink-over-WS / SITL</i>"]
+        MQTTT["mqtt-mavlink.ts<br/><i>cloud relay telemetry</i>"]
+        BLE["ble.ts<br/><i>Bluetooth LE</i>"]
+        CANT["can-transport.ts<br/>mavlink-can-forward<br/><i>DroneCAN</i>"]
+        SLCAN["slcan.ts<br/>slcan-flash-arbiter<br/><i>CAN over serial</i>"]
+    end
+
+    ADAPT --> WSER & WSOCK & MQTTT & BLE & CANT & SLCAN
+
+    WSER --> H1["ðŸš FC over USB"]
+    WSOCK --> H2["ðŸš MAVLink endpoint"]
+    MQTTT --> H3["â˜ï¸ MQTT broker"]
+    BLE --> H4["ðŸš BLE device"]
+    CANT --> H5["ðŸ”Œ CAN bus / DroneCAN"]
+    SLCAN --> H6["ðŸ”Œ CAN via serial"]
+
+    classDef t fill:#1e3a5f,stroke:#4a90d9,color:#fff
+    class WSER,WSOCK,MQTTT,BLE,CANT,SLCAN t
+```
+
+> WebSerial / WebUSB are Chromium-only (Chrome/Edge 89+). Firefox and Safari get WebSocket connections only. The Electron desktop build exists primarily to give every OS native serial/USB access.
+
+---
+
+## 6. Telemetry data flow
+
+How a raw byte off the wire becomes a number on a gauge â€” and why memory stays bounded across a multi-hour flight.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant FC as ðŸš Flight Controller
+    participant TR as Transport (WebSerial/WS/MQTT)
+    participant P as mavlink-parser
+    participant A as mavlink-adapter
+    participant B as bridgeTelemetry()<br/>(drone-manager)
+    participant S as telemetry-store<br/>RingBuffer&lt;T&gt;
+    participant C as React component<br/>(selector subscription)
+
+    FC->>TR: binary MAVLink v2 frame
+    TR->>P: byte stream
+    P->>P: frame sync + CRC_EXTRA validate
+    P->>P: decodePayload() â†’ typed message
+    P->>A: emit decoded message
+    A->>A: fan out to onAttitude / onGps / onBattery callbacks
+    A->>B: callback fires
+    B->>S: ringBuffer.push(sample)  (fixed capacity)
+    Note over S: oldest sample evicted<br/>memory never grows
+    S-->>C: selector (s) => s.field
+    C->>C: re-render only subscribed fields
+    Note over C: useTelemetryFreshness()<br/>flags stale data
+```
+
+Key invariants:
+- **CRC_EXTRA must match the MAVLink XML** or every frame for that message silently fails CRC and is dropped.
+- **`RingBuffer.toArray()` copies** â€” never call in a render path without memoization.
+- **Zustand selectors** subscribe to single fields, not the whole store, to avoid re-render storms.
+
+---
+
+## 7. Cloud relay topology
+
+When a drone is across networks, the agent pushes state to the cloud and the GCS reads it reactively. Telemetry rides MQTT; durable state and commands ride Convex.
+
+```mermaid
+graph TB
+    subgraph AIR["ðŸ›©ï¸ Aircraft"]
+        AG["ADOS Drone Agent (Rust)"]
+    end
+
+    subgraph CF["â˜ï¸ Cloudflare"]
+        TUN["Cloudflare Tunnel<br/>wss://mqtt.altnautica.com/mqtt"]
+    end
+
+    subgraph BROKER["MQTT (tools/mqtt-bridge)"]
+        MOSQ["Mosquitto broker<br/>:9001 WebSocket / MQTTv5"]
+        BRIDGE["MQTTâ†’Convex bridge<br/><i>relays heartbeats + telemetry</i>"]
+    end
+
+    subgraph CVX["Convex backend (convex/)"]
+        STATUS["cmd_droneStatus<br/><i>heartbeat, resources, radio, video, navâ€¦</i>"]
+        CMDS["cmd_droneCommands<br/><i>command queue w/ leases</i>"]
+        DRONES["cmd_drones<br/><i>paired fleet (denormalized pills)</i>"]
+    end
+
+    subgraph VR["Video relay (tools/video-relay)"]
+        FF["ffmpeg<br/>RTSP/WHEP â†’ WebSocket fMP4"]
+    end
+
+    subgraph GCS["ðŸ–¥ï¸ Browser GCS"]
+        MQB["MqttBridge.tsx<br/><i>browser mqtt.js client</i>"]
+        CSB["CloudStatusBridge.tsx<br/><i>Convex reactive query â†’ agent store</i>"]
+        MSE["mse-player.ts<br/><i>MediaSource Extensions, avc1.640029</i>"]
+        WRTC["webrtc-client.ts<br/><i>WHEP low-latency path</i>"]
+    end
+
+    AG -- "heartbeat / telemetry (MQTT)" --> TUN --> MOSQ
+    MOSQ --> BRIDGE --> STATUS
+    AG -- "HD video (RTSP/WHEP)" --> FF
+    MOSQ -. live telemetry .-> MQB
+    STATUS -. reactive .-> CSB
+    CMDS -. reactive .-> CSB
+    DRONES -. reactive .-> CSB
+    FF --> MSE
+    FF --> WRTC
+    GCS -- "enqueue command" --> CMDS --> AG
+
+    classDef air fill:#3a1e1e,stroke:#d94a4a,color:#fff
+    classDef cloud fill:#1e3a5f,stroke:#4a90d9,color:#fff
+    classDef gcs fill:#0b2545,stroke:#4a90d9,color:#fff
+    class AG air
+    class TUN,MOSQ,BRIDGE,STATUS,CMDS,DRONES,FF cloud
+    class MQB,CSB,MSE,WRTC gcs
+```
+
+---
+
+## 8. Command queue lifecycle
+
+Cloud commands aren't fire-and-forget â€” `cmd_droneCommands` is a leased work queue so a crashed agent doesn't strand a command, and non-idempotent commands aren't blindly re-run.
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending: GCS enqueues command
+    pending --> delivering: agent claims row<br/>(claimedAt + lease, attempts++)
+    delivering --> completed: agent acks success
+    delivering --> failed: agent acks failure
+    delivering --> pending: lease expires<br/>(agent crashed/disconnected)<br/>row reclaimable (bounded by attempts)
+    completed --> [*]: retention cron sweeps<br/>by_status_completedAt
+    failed --> [*]: retention cron sweeps
+```
+
+---
+
+## 9. Convex data model
+
+25 tables: 7 auth (from `@convex-dev/auth`) + 18 custom. `cmd_*` tables are GCS-exclusive; the rest are shared/duplicated from the website project for OSS independence.
+
+```mermaid
+erDiagram
+    AUTH ||--o{ profiles : "userId"
+    profiles ||--o{ comments : authors
+    profiles ||--o{ community_items : authors
+
+    cmd_drones ||--|| cmd_droneStatus : "deviceId (heartbeat)"
+    cmd_drones ||--o{ cmd_droneCommands : "deviceId (queue)"
+    cmd_drones ||--o{ cmd_flightLogs : "user fleet"
+    cmd_flightLogs ||--|| cmd_flightLogAggregates : "denormalized totals"
+
+    cmd_drones {
+        string userId
+        string deviceId
+        string name
+        string apiKey
+        string profile "drone|ground-station|compute|lite"
+        string role "direct|relay|receiver"
+        string cloudPosture "local|cloud|self_hosted"
+        array installedPluginIds
+    }
+    cmd_droneStatus {
+        string deviceId
+        object radio "WFB link snapshot"
+        object navigation "GPS-denied / VIO"
+        object manualConnectionUrls
+        array services
+        array peripheralStates
+        any telemetry
+    }
+    cmd_droneCommands {
+        string deviceId
+        string command
+        string status "pending|delivering|completed|failed"
+        number claimedAt "lease"
+        number attempts
+    }
+    cmd_flightLogs {
+        string clientId
+        object adherence
+        object geofenceSnapshot
+        array phases
+        object weatherSnapshot
+        object sunMoon
+    }
+```
+
+**Table groups:**
+
+| Group | Tables | Purpose |
+|-------|--------|---------|
+| Auth | `authTables` (7) | `@convex-dev/auth` accounts/sessions |
+| Pairing & fleet | `cmd_drones`, `cmd_pairingRequests`, `cmd_radioPairing` | Device enrollment, pairing codes |
+| Cloud relay | `cmd_droneStatus`, `cmd_droneCommands` | Heartbeat + leased command queue |
+| Flights | `cmd_flightLogs`, `cmd_flightLogAggregates` | Forensic flight records + fast totals |
+| Missions/prefs | `cmd_missions`, `cmd_connectionPresets`, `cmd_preferences`, `cmd_ai_usage` | User data sync |
+| Plugins | `cmd_plugins*`, plugin archives/jobs/tokens | Extensions registry & install jobs |
+| Signing | `cmd_signingKeys`, `cmd_signingEvents`, `operatorHmacSecrets` | MAVLink signing key custody |
+| Community | `profiles`, `comments`, `community_*`, `changelog_*` | Public-facing site features |
+
+---
+
+## 10. Firmware flashing pipeline
+
+WebUSB DFU and serial bootloader flashing, with board auto-detection â€” no external flasher tool.
+
+```mermaid
+graph LR
+    UI["FC Firmware panel"] --> DET["board auto-detect<br/>serial-bootloader-ids<br/>board-profiles.ts"]
+    DET --> FETCH["fetch firmware<br/>ArduPilot Â· PX4 (GitHub API)<br/>Betaflight Â· iNav manifests"]
+    FETCH --> PARSE["parse image<br/>apj-parser Â· hex-parser<br/>px4-parser"]
+    PARSE --> FLASH{"flash transport"}
+    FLASH -->|STM32 DFU| DFU["stm32-dfu-flash<br/>WebUSB"]
+    FLASH -->|STM32 serial| SER["stm32-serial-flash"]
+    FLASH -->|Rockchip| RK["rockchip-bootrom"]
+    FLASH -->|CAN node| CAN["dronecan-ota<br/>ap-periph"]
+    DFU & SER & RK & CAN --> DONE["âœ… verify + reboot"]
+
+    classDef f fill:#2a1133,stroke:#a86fd9,color:#fff
+    class DFU,SER,RK,CAN f
+```
+
+---
+
+## 11. Mission planning pipeline
+
+Draw on a map â†’ generate a pattern â†’ follow terrain â†’ validate â†’ upload. Pattern generators are **pure functions** (config in, waypoints out â€” no side effects, fully testable).
+
+```mermaid
+graph LR
+    DRAW["draw boundary<br/>drawing-manager (Leaflet)<br/>geo-utils: area/centroid/clip"]
+    GEN["pattern generators (src/lib/patterns)<br/>survey Â· orbit Â· corridor Â· SAR<br/>structure-scan Â· landing Â· vtol-landing"]
+    GSD["GSD calculator<br/>camera footprint + spacing"]
+    TERR["terrain provider<br/>Open Elevation + LRU cache"]
+    FENCE["geofence + rally<br/>geofence-store Â· rally-store"]
+    VAL["mission-validator<br/>pre-upload checks"]
+    IO["mission-io<br/>KML/KMZ Â· CSV Â· .waypoints Â· .plan"]
+    UP["upload via DroneProtocol<br/>(MAVLink mission protocol)"]
+
+    DRAW --> GEN --> GSD
+    GEN --> TERR
+    GEN --> FENCE
+    GSD --> VAL
+    TERR --> VAL
+    FENCE --> VAL
+    IO -.import/export.-> GEN
+    VAL --> UP
+
+    classDef m fill:#10331f,stroke:#3fae6a,color:#fff
+    class DRAW,GEN,GSD,TERR,FENCE,VAL,IO,UP m
+```
+
+---
+
+## 12. Desktop (Electron) process model
+
+The desktop build wraps the same Next.js app â€” no second codebase. It forks the standalone server and points a `BrowserWindow` at it.
+
+```mermaid
+graph TB
+    subgraph MAIN["Main process  Â·  electron/"]
+        M["main.ts<br/><i>app lifecycle</i>"]
+        SRV["server.ts<br/>forks Next.js standalone<br/>on 127.0.0.1:4000"]
+        WIN["window.ts<br/>BrowserWindow"]
+        UPD["updater.ts<br/>electron-updater"]
+        PERM["permissions.ts<br/>serial/USB grants"]
+    end
+    PRELOAD["preload.ts<br/><i>context bridge</i>"]
+    REND["Renderer<br/>= the Next.js GCS"]
+
+    M --> SRV
+    M --> WIN
+    M --> UPD
+    WIN --> PRELOAD --> REND
+    REND -- "http://127.0.0.1:4000" --> SRV
+    REND --> PERM
+
+    classDef e fill:#0b2545,stroke:#4a90d9,color:#fff
+    class M,SRV,WIN,UPD,PERM,PRELOAD,REND e
+```
+
+> Always `127.0.0.1`, never `localhost` â€” macOS may resolve `localhost` to IPv6 `::1` while the standalone server binds IPv4 only. The standalone server serves `/_next/static/*` natively, so no HTTP proxy layer is needed.
+
+---
+
+## 13. Deployment topology
+
+Three distribution targets from one codebase, plus a self-hostable relay tier.
+
+```mermaid
+graph TB
+    SRC["ðŸ“¦ Single TypeScript codebase<br/>(Next.js 16 App Router)"]
+
+    SRC --> WEB["ðŸŒ Hosted web app<br/>command.altnautica.com"]
+    SRC --> DOCKER["ðŸ³ Self-hosted Docker<br/>multi-stage Â· Node 22 alpine<br/>standalone Â· :4000 Â· non-root"]
+    SRC --> DESKTOP["ðŸ’» Electron desktop<br/>.dmg / .exe / .AppImage<br/>(electron-builder)"]
+
+    subgraph RELAYTIER["â˜ï¸ Self-hostable relay tier (tools/)"]
+        D1["Convex deployment"]
+        D2["MQTT bridge (Docker Compose)"]
+        D3["Video relay (Docker Compose)"]
+        D4["SITL launcher (TCPâ†”WS bridge)"]
+    end
+
+    WEB -.optional.-> RELAYTIER
+    DOCKER -.optional.-> RELAYTIER
+
+    CLI["ðŸ› ï¸ npm run cli<br/>setup Â· dev Â· demo Â· sitl Â· services Â· prod Â· deploy"]
+    CLI -.drives.-> SRC
+    CLI -.manages.-> RELAYTIER
+
+    classDef s fill:#3a2a0b,stroke:#d9a441,color:#fff
+    classDef d fill:#0b2545,stroke:#4a90d9,color:#fff
+    classDef r fill:#1e3a5f,stroke:#4a90d9,color:#fff
+    class SRC s
+    class WEB,DOCKER,DESKTOP d
+    class D1,D2,D3,D4 r
+```
+
+---
+
+## 14. Module map
+
+Top-level repository layout:
+
+```
+gcssoln2/
+â”œâ”€â”€ src/
+â”‚   â”œâ”€â”€ app/                  Next.js App Router routes + /api route handlers
+â”‚   â”‚   â””â”€â”€ api/              ados-manifest Â· firmware Â· px4 Â· betaflight Â·
+â”‚   â”‚                         pid-analysis Â· auth Â· lan-pair Â· manifest
+â”‚   â”œâ”€â”€ components/           ~30 domains: fc/ (17 panel groups) Â· planner Â·
+â”‚   â”‚                         flight Â· simulation Â· command Â· dashboard Â·
+â”‚   â”‚                         fleet Â· vision Â· hud Â· indicators Â· ui Â· â€¦
+â”‚   â”œâ”€â”€ stores/               ~64 Zustand stores (domain slices under
+â”‚   â”‚                         ground-station/ Â· settings/ Â· agent-connection/)
+â”‚   â”œâ”€â”€ hooks/                usePanelParams Â· useArmedLock Â· useUnsavedGuard Â· â€¦
+â”‚   â”œâ”€â”€ lib/
+â”‚   â”‚   â”œâ”€â”€ protocol/         â˜… MAVLink + MSP adapters, parsers, encoders,
+â”‚   â”‚   â”‚                       signer, firmware/, transport/, messages/, types/
+â”‚   â”‚   â”œâ”€â”€ patterns/         7 pure-function mission pattern generators
+â”‚   â”‚   â”œâ”€â”€ analysis/         FFT Â· PID scoring Â· motor analysis Â· step response
+â”‚   â”‚   â”œâ”€â”€ flight-analysis/  phase detection Â· wind Â· vibration Â· adherence
+â”‚   â”‚   â”œâ”€â”€ video/            MSE player Â· WebRTC/WHEP Â· SEI parser
+â”‚   â”‚   â”œâ”€â”€ agent/            ADOS agent client Â· capabilities Â· vision Â· pairing
+â”‚   â”‚   â”œâ”€â”€ formats/ drawing/ terrain/ validation/ transforms/  mission tooling
+â”‚   â”‚   â””â”€â”€ dataflash/ ulog/ tlog/                              log parsers
+â”‚   â”œâ”€â”€ mock/                 demo-mode engine + mock protocol + mock params
+â”‚   â”œâ”€â”€ data/  i18n.ts        static data + internationalization
+â”œâ”€â”€ convex/                   â˜… Cloud backend â€” 25 tables, cmd_* functions,
+â”‚                               auth, crons, http actions, plugin registry
+â”œâ”€â”€ electron/                 Desktop wrapper: main Â· window Â· server Â· updater
+â”œâ”€â”€ cli/                      Interactive dev/ops CLI (commands/, lib/)
+â”œâ”€â”€ tools/
+â”‚   â”œâ”€â”€ sitl/                 ArduPilot SITL + TCPâ†”WebSocket bridge
+â”‚   â”œâ”€â”€ mqtt-bridge/          Mosquitto + MQTTâ†’Convex bridge (Docker Compose)
+â”‚   â”œâ”€â”€ video-relay/          RTSPâ†’WebSocket fMP4 relay (ffmpeg, Docker Compose)
+â”‚   â””â”€â”€ selfhost/             self-hosting helpers
+â”œâ”€â”€ locales/  public/         translations + static assets (incl. Cesium)
+â”œâ”€â”€ Dockerfile                multi-stage self-hosted web server image
+â””â”€â”€ electron-builder.yml      desktop packaging config
+```
+
+### Firmware support matrix
+
+| Firmware | Protocol | Status |
+|----------|----------|--------|
+| ArduPilot (Copter/Plane/Rover/Sub) | MAVLink v2 | Full |
+| PX4 | MAVLink v2 | Full |
+| Betaflight | MSP v1/v2 | Full |
+| iNav | MSP v1/v2 | Full |
+
+### Tech stack
+
+| Layer | Technology |
+|-------|-----------|
+| Framework | Next.js 16 (App Router, Turbopack) |
+| UI | React 19, Tailwind v4 |
+| State | Zustand 5 (ring-buffered telemetry) |
+| Maps / 3D | Leaflet + react-leaflet Â· CesiumJS |
+| Protocol | Custom MAVLink v2 + MSP v1/v2 binary codecs |
+| Transport | WebSocket Â· WebSerial Â· WebUSB Â· MQTT Â· BLE Â· CAN |
+| Backend | Convex (optional cloud) |
+| Desktop | Electron 41 |
+| Language | TypeScript (strict) |
+
+---
+
+<sub>Generated from source inspection of the gcssoln2 repository (`altnautica-command` v0.34.4, GPL-3.0-only). Diagrams render on GitHub, in VS Code with a Mermaid extension, or at mermaid.live.</sub>
+</script>
+<script type="module">
+  const raw = document.getElementById('source').textContent;
+  marked.setOptions({ gfm:true, breaks:false });
+  // Render markdown, but keep mermaid code blocks as <pre class="mermaid">
+  const renderer = new marked.Renderer();
+  const origCode = renderer.code.bind(renderer);
+  renderer.code = (code, lang) => {
+    const text = (typeof code === 'object') ? code.text : code;
+    const language = (typeof code === 'object') ? code.lang : lang;
+    if (language === 'mermaid') return '<pre class="mermaid">' + text + '</pre>';
+    return origCode(code, lang);
+  };
+  document.getElementById('content').innerHTML = marked.parse(raw, { renderer });
+
+  // wait for mermaid module to load
+  function start(){
+    if(!window.__mermaid){ return setTimeout(start, 60); }
+    const m = window.__mermaid;
+    m.initialize({ startOnLoad:false, theme:'dark', securityLevel:'loose',
+      themeVariables:{ fontFamily:'Inter, sans-serif', primaryColor:'#0b2545',
+        primaryBorderColor:'#4a90d9', primaryTextColor:'#e6edf3',
+        lineColor:'#5b7fa6', fontSize:'15px' },
+      flowchart:{ curve:'basis', htmlLabels:true } });
+    m.run({ querySelector:'.mermaid' }).then(()=>{
+      document.getElementById('loading').remove();
+    }).catch(e=>{
+      document.getElementById('loading').textContent = 'Mermaid error: '+e.message;
+    });
+  }
+  start();
+</script>
+</body>
+</html>

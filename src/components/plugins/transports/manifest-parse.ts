@@ -1,0 +1,514 @@
+/**
+ * @module ManifestParse
+ * @description Client-side `.adosplug` archive inspection. Extracts
+ * `manifest.yaml`, parses the small subset of YAML the manifest uses,
+ * and computes a SHA-256 over the archive bytes. The cloud-relay path
+ * needs the hash for archive deduplication; the LAN-direct path uses
+ * the agent's `/api/plugins/parse` instead, so the YAML parse here is
+ * a thin client-side preview that does not need to handle every YAML
+ * edge case.
+ *
+ * Limited YAML support is intentional. The manifest schema is fixed by
+ * `product/specs/ados-plugin-system/02-manifest-schema.md` and never
+ * needs anchors, multi-line strings, or flow collections at the top
+ * level. A 30-line parser is enough to render the dialog preview.
+ *
+ * @license GPL-3.0-only
+ */
+
+import JSZip from "jszip";
+import YAML from "yaml";
+
+import type { InstallManifestSummary } from "../PluginInstallDialog";
+import { getMergedCapabilityMeta } from "@/lib/plugins/capabilities";
+import type { PluginRiskLevel, PluginHalf } from "@/lib/plugins/types";
+
+/** Compute SHA-256 over a file using the browser SubtleCrypto API.
+ * Returns the lowercase hex string Convex expects for archive dedup. */
+export async function computeSha256(file: File): Promise<string> {
+  const buffer = await file.arrayBuffer();
+  const digest = await crypto.subtle.digest("SHA-256", buffer);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+/**
+ * Pull `manifest.yaml` text out of the .adosplug archive.
+ * Throws when the file is not a valid zip or the manifest is absent.
+ */
+export async function extractManifestYaml(file: File): Promise<string> {
+  const zip = await JSZip.loadAsync(file);
+  const entry = zip.file("manifest.yaml") ?? zip.file("MANIFEST.yaml");
+  if (!entry) {
+    throw new Error(
+      "Archive is missing manifest.yaml. Is this a valid .adosplug file?",
+    );
+  }
+  return entry.async("string");
+}
+
+/**
+ * Tiny YAML reader for the manifest's top-level scalars, the
+ * `permissions` list, and the rich install-dialog content fields
+ * (`description_long`, `features`, `hardware_requirements`,
+ * `resource_impact`, `required_fc_parameters`, `telemetry_fields`,
+ * `documentation_url`, `screenshots`). Handles only the shapes the
+ * manifest schema actually uses. Returns a shape compatible with the
+ * dialog summary.
+ *
+ * Supported:
+ *   - `key: value`
+ *   - `key:` followed by `  - item` lines (string or `{id: ...}` items)
+ *   - inline `[a, b]` flow sequences for `halves` and
+ *     `hardware_requirements.boards`
+ *   - top-level `key: |` block-literal scalars (carried into
+ *     `description_long`)
+ *   - mapping blocks for `hardware_requirements`, `resource_impact`,
+ *     `required_fc_parameters`, `screenshots`
+ *   - `# comments` and blank lines
+ *
+ * This is intentionally a thin client-side preview parser. The agent's
+ * authoritative `/api/plugins/parse` endpoint runs the strict Pydantic
+ * model and remains the source of truth for installs over LAN-direct;
+ * the cloud-relay path uses this preview to render the modal before
+ * the archive is verified server-side. Missing rich fields stay
+ * undefined for forward compatibility with older manifests.
+ */
+export function parseManifestYaml(text: string): ParsedManifest {
+  // Real YAML 1.2 parser via the `yaml` package. The hand-rolled regex
+  // tower this replaced choked on PyYAML-emitted manifests (the
+  // signed-archive pipeline round-trips through PyYAML which flattens
+  // block-literal scalars to double-quoted multi-line and switches
+  // permission item indents from four spaces to two). Using a real
+  // parser means the modal handles both the source manifest shape and
+  // any downstream re-serialization without special casing.
+  // `strict: false` matches PyYAML last-write-wins on duplicate keys.
+  let doc: unknown;
+  try {
+    doc = YAML.parse(text, { strict: false }) ?? {};
+  } catch (err) {
+    throw new Error(
+      `manifest.yaml is not valid YAML: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  const root = isObject(doc) ? doc : {};
+  const agent = isObject(root.agent) ? (root.agent as Record<string, unknown>) : null;
+  const gcs = isObject(root.gcs) ? (root.gcs as Record<string, unknown>) : null;
+
+  const halves: PluginHalf[] = [];
+  if (agent) halves.push("agent");
+  if (gcs) halves.push("gcs");
+  // Honor an explicit top-level `halves:` if present; only keep
+  // recognized values.
+  if (Array.isArray(root.halves)) {
+    for (const h of root.halves) {
+      const v = String(h).toLowerCase();
+      if ((v === "agent" || v === "gcs") && !halves.includes(v)) {
+        halves.push(v);
+      }
+    }
+  }
+
+  const permissions: Array<{ id: string; required: boolean; half?: PluginHalf }> = [];
+  collectPermissions(agent?.permissions, "agent", permissions);
+  collectPermissions(gcs?.permissions, "gcs", permissions);
+  // Legacy top-level `permissions:` (untagged half). Vision-nav v0.2.2
+  // had this shape; keeping support so historical registry rows still
+  // render correctly.
+  collectPermissions(root.permissions, undefined, permissions);
+
+  return {
+    pluginId: str(root.id) ?? str(root.plugin_id) ?? "",
+    version: str(root.version) ?? "",
+    name: str(root.name) ?? str(root.id) ?? "Unknown plugin",
+    description: str(root.description),
+    author: str(root.author),
+    license: str(root.license),
+    risk: normaliseRisk(str(root.risk)),
+    signerId: str(root.signer_id) ?? str((root as Record<string, unknown>).signerId),
+    halves,
+    permissions,
+    descriptionLong: str(root.description_long),
+    features: stringArray(root.features),
+    hardwareRequirements: parseHardwareRequirements(root.hardware_requirements),
+    resourceImpact: parseResourceImpact(root.resource_impact),
+    requiredFcParameters: parseRequiredFcParameters(root.required_fc_parameters),
+    telemetryFields: stringArray(root.telemetry_fields),
+    documentationUrl: str(root.documentation_url),
+    screenshots: parseScreenshots(root.screenshots),
+  };
+}
+
+function isObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function str(v: unknown): string | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v === "string") return v;
+  if (typeof v === "number" || typeof v === "boolean") return String(v);
+  return undefined;
+}
+
+function num(v: unknown): number | undefined {
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string") {
+    const n = Number(v);
+    if (Number.isFinite(n)) return n;
+  }
+  return undefined;
+}
+
+function stringArray(v: unknown): string[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out: string[] = [];
+  for (const item of v) {
+    const s = str(item);
+    if (s !== undefined && s !== "") out.push(s);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function collectPermissions(
+  source: unknown,
+  half: PluginHalf | undefined,
+  into: Array<{ id: string; required: boolean; half?: PluginHalf }>,
+): void {
+  if (!Array.isArray(source)) return;
+  for (const entry of source) {
+    if (typeof entry === "string") {
+      if (entry.trim() === "") continue;
+      const row: { id: string; required: boolean; half?: PluginHalf } = {
+        id: entry.trim(),
+        required: true,
+      };
+      if (half !== undefined) row.half = half;
+      into.push(row);
+      continue;
+    }
+    if (isObject(entry)) {
+      const id = str(entry.id);
+      if (!id) continue;
+      const required = entry.required === false ? false : true;
+      const row: { id: string; required: boolean; half?: PluginHalf } = {
+        id,
+        required,
+      };
+      if (half !== undefined) row.half = half;
+      into.push(row);
+    }
+  }
+}
+
+function parseHardwareRequirements(v: unknown): ParsedHardwareRequirements | undefined {
+  if (!isObject(v)) return undefined;
+  const out: ParsedHardwareRequirements = {
+    cameras: str(v.cameras),
+    fcFirmware: str(v.fc_firmware ?? (v as Record<string, unknown>).fcFirmware),
+    boards: stringArray(v.boards),
+    optional: stringArray(v.optional),
+  };
+  if (
+    out.cameras === undefined &&
+    out.fcFirmware === undefined &&
+    out.boards === undefined &&
+    out.optional === undefined
+  ) {
+    return undefined;
+  }
+  return out;
+}
+
+function parseResourceImpact(v: unknown): ParsedResourceImpact | undefined {
+  if (!isObject(v)) return undefined;
+  const out: ParsedResourceImpact = {
+    cpuPercentPeak: num(v.cpu_percent_peak ?? (v as Record<string, unknown>).cpuPercentPeak),
+    ramMb: num(v.ram_mb ?? (v as Record<string, unknown>).ramMb),
+    pids: num(v.pids),
+    startupTimeSeconds: num(
+      v.startup_time_seconds ?? (v as Record<string, unknown>).startupTimeSeconds,
+    ),
+    outputRateHz: num(v.output_rate_hz ?? (v as Record<string, unknown>).outputRateHz),
+  };
+  if (
+    out.cpuPercentPeak === undefined &&
+    out.ramMb === undefined &&
+    out.pids === undefined &&
+    out.startupTimeSeconds === undefined &&
+    out.outputRateHz === undefined
+  ) {
+    return undefined;
+  }
+  return out;
+}
+
+function parseFcParameterArray(v: unknown): ParsedFcParameter[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out: ParsedFcParameter[] = [];
+  for (const entry of v) {
+    if (!isObject(entry)) continue;
+    const param = str(entry.param);
+    if (!param) continue;
+    const row: ParsedFcParameter = { param };
+    const note = str(entry.note);
+    const value = str(entry.value);
+    if (note !== undefined) row.note = note;
+    if (value !== undefined) row.value = value;
+    out.push(row);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function parseRequiredFcParameters(v: unknown): ParsedRequiredFcParameters | undefined {
+  if (!isObject(v)) return undefined;
+  const out: ParsedRequiredFcParameters = {
+    ardupilot: parseFcParameterArray(v.ardupilot),
+    px4: parseFcParameterArray(v.px4),
+    inav: parseFcParameterArray(v.inav),
+  };
+  if (
+    out.ardupilot === undefined &&
+    out.px4 === undefined &&
+    out.inav === undefined
+  ) {
+    return undefined;
+  }
+  return out;
+}
+
+function parseScreenshots(v: unknown): ParsedScreenshot[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out: ParsedScreenshot[] = [];
+  for (const entry of v) {
+    if (!isObject(entry)) continue;
+    const url = str(entry.url);
+    if (!url) continue;
+    const row: ParsedScreenshot = { url };
+    const caption = str(entry.caption);
+    if (caption !== undefined) row.caption = caption;
+    out.push(row);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+export interface ParsedHardwareRequirements {
+  cameras?: string;
+  fcFirmware?: string;
+  boards?: string[];
+  optional?: string[];
+}
+
+export interface ParsedResourceImpact {
+  cpuPercentPeak?: number;
+  outputRateHz?: number;
+  ramMb?: number;
+  pids?: number;
+  startupTimeSeconds?: number;
+}
+
+export interface ParsedFcParameter {
+  param: string;
+  note?: string;
+  value?: string;
+}
+
+export interface ParsedRequiredFcParameters {
+  ardupilot?: ParsedFcParameter[];
+  px4?: ParsedFcParameter[];
+  inav?: ParsedFcParameter[];
+}
+
+export interface ParsedScreenshot {
+  url: string;
+  caption?: string;
+}
+
+export interface ParsedManifest {
+  pluginId: string;
+  version: string;
+  name: string;
+  description?: string;
+  author?: string;
+  license?: string;
+  risk: PluginRiskLevel;
+  signerId?: string;
+  halves: ReadonlyArray<PluginHalf>;
+  permissions: ReadonlyArray<{
+    id: string;
+    required: boolean;
+    /** Which half declared this permission (`agent` or `gcs`). Set when
+     * the parser walked an indented `agent.permissions:` or
+     * `gcs.permissions:` block. Legacy top-level `permissions:` entries
+     * leave this undefined. */
+    half?: PluginHalf;
+  }>;
+  /** Long-form description from a YAML block literal. Renders as a
+   * paragraph in the install-modal summary. */
+  descriptionLong?: string;
+  /** Bullet list of feature copy the modal renders alongside the
+   * permission summary. */
+  features?: string[];
+  /** Hardware-side requirements surfaced as a card in the modal. */
+  hardwareRequirements?: ParsedHardwareRequirements;
+  /** Forecast runtime impact. Pure copy; the supervisor enforces the
+   * hard limits declared under ``agent.resources``. */
+  resourceImpact?: ParsedResourceImpact;
+  /** Per-firmware parameter hints the operator should set after install. */
+  requiredFcParameters?: ParsedRequiredFcParameters;
+  /** Telemetry topic paths the plugin will publish once running. */
+  telemetryFields?: string[];
+  /** Public-docs URL for the plugin overview. https:// only. */
+  documentationUrl?: string;
+  /** Screenshot URLs rendered as a gallery in the modal. Absent until
+   * we host real images. */
+  screenshots?: ParsedScreenshot[];
+}
+
+function stripQuotes(s: string): string {
+  return s.replace(/^["']|["']$/g, "");
+}
+
+function normaliseRisk(s: string | undefined): PluginRiskLevel {
+  const v = (s ?? "low").toLowerCase();
+  if (v === "low" || v === "medium" || v === "high" || v === "critical") {
+    return v;
+  }
+  return "low";
+}
+
+/** Side inputs the registry path passes through that the manifest YAML
+ * text itself does not carry. The Convex `registry_versions` row is
+ * authoritative for these — the manifest copy is just for display. */
+export interface InstallSummaryOverrides {
+  /** Signer key id from the registry row. Overrides the manifest's
+   * embedded `signer_id` field when present. */
+  signerId?: string;
+  /** Vendor-attribution rows from the registry. The manifest YAML's
+   * agent block carries the same data, but the parser does not walk
+   * `agent.vendor_attribution` today — pass the row's normalized array
+   * through so the modal renders bundled vendor binaries. */
+  vendorAttribution?: ReadonlyArray<{
+    name?: string;
+    license?: string;
+    source_url?: string;
+    upstream_version?: string;
+    notice?: string;
+  }>;
+  /** SHA-256 of the archive bytes for the click-to-copy chip. */
+  archiveSha256?: string;
+}
+
+/**
+ * Convert a `ParsedManifest` into the dialog's `InstallManifestSummary`
+ * by attaching trust signals derived from the signer id format. The
+ * agent-side parse endpoint computes the same signals server-side; this
+ * keeps the cloud-relay path consistent when the agent isn't reachable.
+ */
+export function toInstallSummary(
+  parsed: ParsedManifest,
+  manifestHash: string,
+  overrides: InstallSummaryOverrides = {},
+): InstallManifestSummary & { manifestHash: string } {
+  // Registry row wins over the manifest's embedded signer_id because
+  // the row is what the registry actually signed.
+  const signerId = overrides.signerId ?? parsed.signerId;
+
+  const trustSignals: Array<"signed" | "unsigned" | "verified-publisher"> = [];
+  if (signerId) {
+    trustSignals.push("signed");
+    if (/^altnautica-\d{4}-[A-Z]$/.test(signerId)) {
+      trustSignals.push("verified-publisher");
+    }
+  }
+  // Intentionally omit the "unsigned" signal until the signing pipeline
+  // is producing signatures for every published archive. The badge
+  // component itself stays in the tree so the dialog can re-enable it
+  // once unsigned archives become an exception worth flagging again.
+  return {
+    pluginId: parsed.pluginId,
+    version: parsed.version,
+    name: parsed.name,
+    description: parsed.description,
+    author: parsed.author,
+    license: parsed.license,
+    risk: parsed.risk,
+    halves: [...parsed.halves],
+    signerId,
+    trustSignals,
+    permissions: parsed.permissions.map((p) => {
+      // The merged catalog resolves agent-side ids through the
+      // `agent-capabilities.ts` mirror, GCS-side ids through the local
+      // catalog, and unknown ids through a placeholder flagged
+      // `unknown`. Either way, the row always has a label and a
+      // (possibly empty) description so the modal never renders a
+      // bare id without context.
+      const meta = getMergedCapabilityMeta(p.id);
+      const unknown =
+        (meta as { unknown?: boolean }).unknown === true ? true : undefined;
+      return {
+        id: p.id,
+        required: p.required,
+        half: p.half,
+        label: unknown ? undefined : meta.label,
+        description: unknown ? undefined : meta.description,
+        category: unknown ? undefined : meta.category,
+        risk: unknown ? undefined : meta.risk,
+        risk_reason: unknown ? undefined : meta.risk_reason,
+        unknown,
+      };
+    }),
+    vendorAttribution: overrides.vendorAttribution
+      ? overrides.vendorAttribution.map((v) => ({ ...v }))
+      : undefined,
+    archiveSha256: overrides.archiveSha256,
+    // Rich install-dialog content fields. Forward-compatible
+    // pass-through: missing fields stay undefined so older manifests
+    // and the agent's authoritative parse (which may omit any of these
+    // for legacy plugins) render unchanged.
+    descriptionLong: parsed.descriptionLong,
+    features: parsed.features ? [...parsed.features] : undefined,
+    hardwareRequirements: parsed.hardwareRequirements
+      ? {
+          cameras: parsed.hardwareRequirements.cameras,
+          fcFirmware: parsed.hardwareRequirements.fcFirmware,
+          boards: parsed.hardwareRequirements.boards
+            ? [...parsed.hardwareRequirements.boards]
+            : undefined,
+          optional: parsed.hardwareRequirements.optional
+            ? [...parsed.hardwareRequirements.optional]
+            : undefined,
+        }
+      : undefined,
+    resourceImpact: parsed.resourceImpact
+      ? {
+          cpuPercentPeak: parsed.resourceImpact.cpuPercentPeak,
+          ramMb: parsed.resourceImpact.ramMb,
+          pids: parsed.resourceImpact.pids,
+          startupTimeSeconds: parsed.resourceImpact.startupTimeSeconds,
+          outputRateHz: parsed.resourceImpact.outputRateHz,
+        }
+      : undefined,
+    requiredFcParameters: parsed.requiredFcParameters
+      ? {
+          ardupilot: parsed.requiredFcParameters.ardupilot
+            ? parsed.requiredFcParameters.ardupilot.map((p) => ({ ...p }))
+            : undefined,
+          px4: parsed.requiredFcParameters.px4
+            ? parsed.requiredFcParameters.px4.map((p) => ({ ...p }))
+            : undefined,
+          inav: parsed.requiredFcParameters.inav
+            ? parsed.requiredFcParameters.inav.map((p) => ({ ...p }))
+            : undefined,
+        }
+      : undefined,
+    telemetryFields: parsed.telemetryFields
+      ? [...parsed.telemetryFields]
+      : undefined,
+    documentationUrl: parsed.documentationUrl,
+    screenshots: parsed.screenshots
+      ? parsed.screenshots.map((s) => ({ ...s }))
+      : undefined,
+    manifestHash,
+  };
+}

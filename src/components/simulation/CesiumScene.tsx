@@ -1,0 +1,338 @@
+/**
+ * @module CesiumScene
+ * @description CesiumJS Viewer wrapper with terrain, imagery, and dark theme configuration.
+ * Sets CESIUM_BASE_URL before import, creates viewer with dark CARTO tiles.
+ * Split into multiple effects: mount-only viewer creation, token update,
+ * imagery switching, buildings toggle, terrain exaggeration.
+ * @license GPL-3.0-only
+ */
+
+"use client";
+
+import { useEffect, useRef } from "react";
+
+// Set CESIUM_BASE_URL before cesium is imported
+if (typeof window !== "undefined") {
+  (window as Window & { CESIUM_BASE_URL?: string }).CESIUM_BASE_URL =
+    process.env.CESIUM_BASE_URL ||
+    "https://cesium.com/downloads/cesiumjs/releases/1.138/Build/Cesium/";
+}
+
+import {
+  Viewer,
+  Ion,
+  Terrain,
+  ArcGISTiledElevationTerrainProvider,
+  SceneMode,
+  ImageryLayer,
+  UrlTemplateImageryProvider,
+  Credit,
+  Color,
+  Cesium3DTileset,
+  Cesium3DTileStyle,
+  type Viewer as CesiumViewer,
+  type TileProviderError,
+} from "cesium";
+import "cesium/Build/Cesium/Widgets/widgets.css";
+
+interface CesiumSceneProps {
+  onReady?: (viewer: CesiumViewer) => void;
+  onError?: (error: Error) => void;
+  /** Cesium Ion access token. When set, enables Cesium World Terrain. Otherwise falls back to ArcGIS elevation. */
+  cesiumToken?: string;
+  /** Imagery mode: "dark" for CARTO dark tiles, "satellite" for Bing Maps Aerial (requires Ion token). */
+  imageryMode?: "dark" | "satellite";
+  /** Enable Cesium OSM Buildings 3D tileset (requires Ion token). */
+  buildingsEnabled?: boolean;
+  /** Terrain exaggeration factor. Defaults to 1 (no exaggeration). */
+  terrainExaggeration?: number;
+}
+
+// Replace Cesium's default `console.error({})` on tile failures with a readable line.
+// The listener must not throw.
+function attachImageryErrorListener(
+  provider: UrlTemplateImageryProvider,
+  label: string
+) {
+  provider.errorEvent.addEventListener((error: TileProviderError) => {
+    try {
+      console.warn("[Cesium imagery]", label, {
+        message: error?.message,
+        x: error?.x,
+        y: error?.y,
+        level: error?.level,
+        timesRetried: error?.timesRetried ?? 0,
+        error: error?.error,
+      });
+    } catch {
+      /* swallow */
+    }
+  });
+}
+
+function attachLayerErrorListener(layer: ImageryLayer, label: string) {
+  layer.errorEvent.addEventListener((error: unknown) => {
+    try {
+      console.warn("[Cesium imagery layer]", label, error);
+    } catch {
+      /* swallow */
+    }
+  });
+}
+
+function createDarkCartoLayer(): ImageryLayer {
+  const provider = new UrlTemplateImageryProvider({
+    url: "https://basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png",
+    credit: "CARTO",
+    minimumLevel: 0,
+    maximumLevel: 18,
+  });
+  attachImageryErrorListener(provider, "carto-dark");
+  const layer = new ImageryLayer(provider);
+  attachLayerErrorListener(layer, "carto-dark");
+  return layer;
+}
+
+function createEsriSatelliteLayer(): ImageryLayer {
+  const provider = new UrlTemplateImageryProvider({
+    url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+    credit: new Credit("Esri, Maxar, Earthstar Geographics"),
+    maximumLevel: 18,
+  });
+  attachImageryErrorListener(provider, "esri-world-imagery");
+  const layer = new ImageryLayer(provider);
+  attachLayerErrorListener(layer, "esri-world-imagery");
+  return layer;
+}
+
+export default function CesiumScene({
+  onReady,
+  onError,
+  cesiumToken,
+  imageryMode = "dark",
+  buildingsEnabled = false,
+  terrainExaggeration = 1,
+}: CesiumSceneProps) {
+  // SimulationViewer already resolves Convex token → env-var fallback before passing in.
+  const effectiveToken = cesiumToken;
+  const containerRef = useRef<HTMLDivElement>(null);
+  const viewerRef = useRef<CesiumViewer | null>(null);
+  const tilesetRef = useRef<Cesium3DTileset | null>(null);
+
+  // Stable refs for callbacks so mount effect doesn't re-run
+  const onReadyRef = useRef(onReady);
+  const onErrorRef = useRef(onError);
+
+  useEffect(() => {
+    onReadyRef.current = onReady;
+    onErrorRef.current = onError;
+  }, [onReady, onError]);
+
+  // Effect 1: Mount-only — create viewer with basic config
+  useEffect(() => {
+    if (!containerRef.current) return;
+
+    let viewer: InstanceType<typeof Viewer> | null = null;
+
+    try {
+      viewer = new Viewer(containerRef.current, {
+        sceneMode: SceneMode.SCENE3D,
+        scene3DOnly: true,
+        baseLayer: false,
+        animation: false,
+        timeline: false,
+        baseLayerPicker: false,
+        fullscreenButton: false,
+        geocoder: false,
+        homeButton: false,
+        infoBox: false,
+        navigationHelpButton: false,
+        sceneModePicker: false,
+        selectionIndicator: false,
+        vrButton: false,
+        orderIndependentTranslucency: false,
+        requestRenderMode: true,
+        maximumRenderTimeChange: 0,
+      });
+
+      // Dark sky
+      viewer.scene.backgroundColor = Color.fromCssColorString("#0a0a0f");
+      viewer.scene.globe.baseColor = Color.fromCssColorString("#0a0a0f");
+      viewer.scene.globe.showGroundAtmosphere = false;
+      if (viewer.scene.skyAtmosphere) viewer.scene.skyAtmosphere.show = false;
+      if (viewer.scene.sun) viewer.scene.sun.show = false;
+      if (viewer.scene.moon) viewer.scene.moon.show = false;
+      if (viewer.scene.skyBox) viewer.scene.skyBox.show = false;
+      viewer.scene.fog.enabled = true;
+      viewer.scene.fog.density = 2.0e-4;
+
+      // Imagery layers are owned by Effect 3 (imagery switching). Don't add one here.
+
+      // ArcGIS terrain as initial fallback (upgraded to Cesium World Terrain when token arrives).
+      // Attach a .catch on the provider promise so a rejection surfaces as a readable warning
+      // instead of an unhandled promise rejection that Cesium's error path prints as `{}`.
+      const arcgisTerrainPromise = ArcGISTiledElevationTerrainProvider.fromUrl(
+        "https://elevation3d.arcgis.com/arcgis/rest/services/WorldElevation3D/Terrain3D/ImageServer"
+      );
+      arcgisTerrainPromise.catch((err: unknown) => {
+        console.warn("[Cesium terrain] ArcGIS fallback failed", err);
+      });
+      viewer.scene.setTerrain(new Terrain(arcgisTerrainPromise));
+
+      // Terrain rendering settings
+      viewer.scene.globe.depthTestAgainstTerrain = true;
+      viewer.scene.globe.enableLighting = false;
+
+      // Prevent camera from clipping through terrain at deep zoom
+      viewer.scene.screenSpaceCameraController.minimumZoomDistance = 15;
+
+      // Hide Cesium credits
+      const creditContainer = viewer.cesiumWidget.creditContainer as HTMLElement;
+      if (creditContainer) creditContainer.style.display = "none";
+
+      viewerRef.current = viewer;
+      onReadyRef.current?.(viewer);
+    } catch (err) {
+      onErrorRef.current?.(err instanceof Error ? err : new Error(String(err)));
+    }
+
+    return () => {
+      if (viewer && !viewer.isDestroyed()) viewer.destroy();
+      viewerRef.current = null;
+      tilesetRef.current = null;
+    };
+  }, []);
+
+  // Effect 2: Token update — upgrade terrain to Cesium World Terrain without recreating viewer
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    if (!viewer || viewer.isDestroyed() || !effectiveToken) return;
+
+    Ion.defaultAccessToken = effectiveToken;
+    const worldTerrain = Terrain.fromWorldTerrain({
+      requestVertexNormals: true,
+      requestWaterMask: true,
+    });
+    worldTerrain.errorEvent.addEventListener((err: unknown) => {
+      console.warn("[Cesium terrain] Cesium World Terrain failed", err);
+    });
+    viewer.scene.setTerrain(worldTerrain);
+    viewer.scene.requestRender();
+  }, [effectiveToken]);
+
+  // Effect 3: Imagery switching with cross-fade
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    if (!viewer || viewer.isDestroyed()) return;
+
+    let cancelled = false;
+    let rafId: number | undefined;
+    let layerRef: ImageryLayer | null = null;
+
+    function crossFade(newLayer: ImageryLayer) {
+      if (cancelled || !viewer || viewer.isDestroyed()) return;
+      layerRef = newLayer;
+
+      const hadExistingLayer = viewer.imageryLayers.length > 0;
+      newLayer.alpha = hadExistingLayer ? 0 : 1;
+      viewer.imageryLayers.add(newLayer);
+      viewer.scene.requestRender();
+
+      if (!hadExistingLayer) return; // no fade on first paint — nothing to fade from
+
+      const startTime = performance.now();
+      const duration = 300;
+
+      function animate(now: number) {
+        if (cancelled || !viewer || viewer.isDestroyed()) return;
+        const progress = Math.min((now - startTime) / duration, 1);
+        newLayer.alpha = progress;
+        viewer.scene.requestRender();
+
+        if (progress < 1) {
+          rafId = requestAnimationFrame(animate);
+        } else {
+          // Remove all old layers (everything except the new one)
+          while (viewer.imageryLayers.length > 1) {
+            viewer.imageryLayers.remove(viewer.imageryLayers.get(0));
+          }
+        }
+      }
+
+      rafId = requestAnimationFrame(animate);
+    }
+
+    if (imageryMode === "satellite") {
+      // Esri World Imagery. Free, no token needed, same provider as Leaflet maps.
+      crossFade(createEsriSatelliteLayer());
+    } else {
+      crossFade(createDarkCartoLayer());
+    }
+
+    return () => {
+      cancelled = true;
+      if (rafId !== undefined) cancelAnimationFrame(rafId);
+      if (viewer && !viewer.isDestroyed() && layerRef) {
+        try { viewer.imageryLayers.remove(layerRef); } catch { /* already removed */ }
+      }
+    };
+  }, [imageryMode]);
+
+  // Effect 4: Buildings toggle (imagery-mode-aware styling)
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    if (!viewer || viewer.isDestroyed()) return;
+
+    let cancelled = false;
+    let localTileset: Cesium3DTileset | null = null;
+
+    // Remove any tileset from a previous effect run (handles imagery mode + buildings toggle)
+    if (tilesetRef.current) {
+      viewer.scene.primitives.remove(tilesetRef.current);
+      tilesetRef.current = null;
+    }
+
+    if (buildingsEnabled && effectiveToken) {
+      Ion.defaultAccessToken = effectiveToken;
+      const buildingColor =
+        imageryMode === "satellite"
+          ? "color('rgba(200, 210, 230, 0.85)')"
+          : "color('rgba(30, 42, 71, 1.0)')";
+
+      Cesium3DTileset.fromIonAssetId(96188).then((tileset) => {
+        if (cancelled || !viewer || viewer.isDestroyed()) return;
+        tileset.style = new Cesium3DTileStyle({
+          color: buildingColor,
+        });
+        viewer.scene.primitives.add(tileset);
+        localTileset = tileset;
+        tilesetRef.current = tileset;
+        viewer.scene.requestRender();
+      }).catch(() => {
+        // Silently ignore — buildings are a non-critical enhancement
+      });
+    } else {
+      viewer.scene.requestRender();
+    }
+
+    return () => {
+      cancelled = true;
+      // Remove the tileset THIS effect run installed, not whatever is currently in the ref
+      if (localTileset && viewer && !viewer.isDestroyed()) {
+        viewer.scene.primitives.remove(localTileset);
+        if (tilesetRef.current === localTileset) tilesetRef.current = null;
+      }
+    };
+  }, [buildingsEnabled, imageryMode, effectiveToken]);
+
+  // Effect 5: Terrain exaggeration
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    if (!viewer || viewer.isDestroyed()) return;
+
+    viewer.scene.verticalExaggeration = terrainExaggeration ?? 1;
+    viewer.scene.requestRender();
+  }, [terrainExaggeration]);
+
+  return <div ref={containerRef} className="w-full h-full absolute inset-0" />;
+}
