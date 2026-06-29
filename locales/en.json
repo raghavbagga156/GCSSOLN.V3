@@ -22,6 +22,7 @@
       "freeForever": "Free Forever",
       "openSource": "GPL-3.0 Open Source",
       "getStarted": "Get Started",
+      "tryDemo": "Try Demo Mode",
       "privacy": "Your data stays on this device.",
       "privacyDetail": "We don't collect or track anything."
     },
@@ -620,7 +621,9 @@
     "title": "No Drones Connected",
     "description": "Connect a flight controller via USB or network to get started with ADOS Mission Control.",
     "connectDrone": "Connect Drone",
-    "commandPaletteHint": "to open command palette"
+    "commandPaletteHint": "to open command palette",
+    "demoHint": "No hardware handy? Explore the full interface with 5 simulated drones.",
+    "enterDemo": "Enter Demo Mode"
   },
   "connect": {
     "title": "Connect to Drone",

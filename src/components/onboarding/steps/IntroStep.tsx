@@ -15,11 +15,12 @@ import { BackButton } from "./BackButton";
 interface Props {
   next: () => void;
   back: () => void;
+  onTryDemo: () => void;
   dotStep: number;
   totalSteps: number;
 }
 
-export function IntroStep({ next, back, dotStep, totalSteps }: Props) {
+export function IntroStep({ next, back, onTryDemo, dotStep, totalSteps }: Props) {
   const t = useTranslations("welcome");
 
   return (
@@ -64,13 +65,22 @@ export function IntroStep({ next, back, dotStep, totalSteps }: Props) {
           <span><strong className="text-text-secondary">{t("intro.privacy")}</strong> {t("intro.privacyDetail")}</span>
         </p>
 
-        <button
-          type="button"
-          onClick={next}
-          className={`${PRIMARY_CTA_CLASS} self-start`}
-        >
-          {t("intro.getStarted")} →
-        </button>
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={next}
+            className={PRIMARY_CTA_CLASS}
+          >
+            {t("intro.getStarted")} →
+          </button>
+          <button
+            type="button"
+            onClick={onTryDemo}
+            className="h-10 px-6 border border-border-default text-text-secondary text-sm font-medium hover:text-text-primary hover:border-accent-primary/50 transition-all rounded-sm"
+          >
+            {t("intro.tryDemo")}
+          </button>
+        </div>
 
         <StepDots step={dotStep} total={totalSteps} />
       </div>

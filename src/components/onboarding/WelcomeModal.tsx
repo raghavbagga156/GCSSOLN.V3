@@ -30,7 +30,7 @@ import {
 import { useGcsLocationStore, type GeoPermission } from "@/stores/gcs-location-store";
 import { type Jurisdiction } from "@/lib/jurisdiction";
 import type { UnitSystem, ThemeMode } from "@/stores/settings-store";
-import { THEME_CARDS, detectBrowserLocale } from "./constants";
+import { THEME_CARDS, detectBrowserLocale, DISCLAIMER_VERSION } from "./constants";
 import { LanguageStep } from "./steps/LanguageStep";
 import { IntroStep } from "./steps/IntroStep";
 import { DisclaimerStep } from "./steps/DisclaimerStep";
@@ -57,6 +57,7 @@ export function WelcomeModal() {
   const setOperatorRegionStored = useSettingsStore((s) => s.setOperatorRegion);
   const setUnitsStored = useSettingsStore((s) => s.setUnits);
   const setDemoModeStored = useSettingsStore((s) => s.setDemoMode);
+  const setDisclaimerAccepted = useSettingsStore((s) => s.setDisclaimerAccepted);
   const setAudioEnabledStored = useSettingsStore((s) => s.setAudioEnabled);
   const setLocationEnabledStored = useSettingsStore((s) => s.setLocationEnabled);
   const setThemeMode = useSettingsStore((s) => s.setThemeMode);
@@ -143,6 +144,17 @@ export function WelcomeModal() {
     setLocationChecking(false);
     setLocationPermission(perm);
     if (perm === "granted") setLocalLocationEnabled(true);
+  };
+
+  // One-click demo entry from the intro screen: enable the demo toggle the
+  // mock engine watches, auto-accept the disclaimer (the demo first-install
+  // default does the same, and the DisclaimerGate would otherwise block the
+  // app), and mark onboarding complete so this modal closes onto the
+  // populated dashboard. Skips the remaining setup steps by design.
+  const handleTryDemo = () => {
+    setDemoModeStored(true);
+    setDisclaimerAccepted(DISCLAIMER_VERSION);
+    setOnboarded(true);
   };
 
   const handleGetStarted = () => {
@@ -239,6 +251,7 @@ export function WelcomeModal() {
           <IntroStep
             next={() => advance(2)}
             back={() => back(0)}
+            onTryDemo={handleTryDemo}
             dotStep={dotStep}
             totalSteps={totalSteps}
           />

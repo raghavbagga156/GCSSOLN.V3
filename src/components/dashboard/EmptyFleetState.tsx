@@ -7,14 +7,16 @@
 "use client";
 
 import { useTranslations } from "next-intl";
-import { Cpu, Plug } from "lucide-react";
+import { Cpu, Plug, Rocket } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useConnectDialogStore } from "@/stores/connect-dialog-store";
 import { usePairDialogStore } from "@/stores/pair-dialog-store";
+import { useSettingsStore } from "@/stores/settings-store";
 
 export function EmptyFleetState() {
   const openDialog = useConnectDialogStore((s) => s.openDialog);
   const openPairing = usePairDialogStore((s) => s.openDialog);
+  const setDemoMode = useSettingsStore((s) => s.setDemoMode);
   const t = useTranslations("emptyState");
   const tLink = useTranslations("linkUp");
 
@@ -45,6 +47,21 @@ export function EmptyFleetState() {
         <p className="max-w-md text-[11px] text-text-tertiary leading-relaxed">
           {tLink("disambiguation")}
         </p>
+
+        {/* No-hardware path: one click re-enables demo mode (the persisted
+            settings toggle), which DemoProvider observes to start the mock
+            fleet — so a user who switched demo off can always get back in. */}
+        <div className="flex flex-col items-center gap-2 w-full pt-3 mt-1 border-t border-border-default">
+          <p className="text-[11px] text-text-tertiary">{t("demoHint")}</p>
+          <Button
+            variant="secondary"
+            icon={<Rocket size={14} />}
+            onClick={() => setDemoMode(true)}
+          >
+            {t("enterDemo")}
+          </Button>
+        </div>
+
         <p className="text-[10px] text-text-tertiary">
           <kbd className="border border-border-default px-1 py-0.5 font-mono">⌘K</kbd>{" "}
           {t("commandPaletteHint")}
